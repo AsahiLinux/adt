@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#![no_std]
+
+use core::ffi::*;
+use core::mem::size_of;
+
+use arrayvec::ArrayVec;
+use zerocopy::{FromBytes, IntoBytes};
+use zerocopy_derive::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdtError {
+    #[error("Not found")]
+    NotFound = -1,
+    #[error("Bad offset")]
+    BadOffset = -4,
+    #[error("Bad path")]
+    BadPath = -5,
+    #[error("Bad #cells")]
+    BadNCells = -14,
+    #[error("Bad value")]
+    BadValue = -15,
+    #[error("Bad length")]
+    BadLength = -20,
+}
+
+const ADT_ALIGN: usize = 4;
+const ADT_MAX_DEPTH: usize = 8;
+
+type Trace<'a> = ArrayVec<ADTNode<'a>, ADT_MAX_DEPTH>;
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct ADT([u8]);
+
+fn align(u: usize) -> usize {
+    (u + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1)
+}
+
+impl ADT {
+    pub fn from_slice(slice: &[u8]) -> Result<&Self, AdtError> {
+        let adt = ADT::ref_from_bytes(slice).map_err(|_| AdtError::BadOffset)?;
+
+        // assert root node validity
+        adt.node_from_offset(0)?;
+
+        Ok(adt)
+    }
+
+    pub fn root(&self) -> ADTNode<'_> {
+        self.node_from_offset(0).unwrap()
+    }
+
+    /// Get a reference to a node at a specified path, tracing the path to the
+    /// desired node
+    pub fn node_path_trace(
+        &self,
+        path: &str,
+    ) -> Result<(ADTNode<'_>, Trace<'_>), AdtError> {
+        let mut b = Trace::default();
+        let mut p = path;
+        let mut n = self.root();
+
+        while {
+            p = p.trim_start_matches('/');
+            !p.is_empty()
+        } {
+            let (cursor, rest) = match p.find('/') {
+                Some(pos) => p.split_at(pos),
+                None => (p, ""),
+            };
+
+            n = n.subnode_by_name(cursor)?;
+            b.try_push(n).map_err(|_| AdtError::BadPath)?;
+            p = rest;
+        }
+
+        Ok((n, b))
+    }
+
+    pub fn node_path(&self, path: &str) -> Result<ADTNode<'_>, AdtError> {
+        let (node, _trace) = self.node_path_trace(path)?;
+        Ok(node)
+    }
+
+    /// Returns a reference to the ADTNodeHeader at the given address
+    fn node_from_offset(&self, offset: usize) -> Result<ADTNode<'_>, AdtError> {
+        let header = ADTNodeHeader::ref_from_prefix(&self.0[offset..])
+            .map_err(|_| AdtError::BadOffset)?
+            .0;
+
+        if header.property_count > 2048 || header.property_count == 0 || header.child_count > 2048 {
+            return Err(AdtError::BadOffset);
+        }
+
+        Ok(ADTNode {
+            container: self,
+            header,
+        })
+    }
+
+    /// Returns a reference to the ADTNodeHeader at the given address
+    fn property_from_offset(&self, offset: usize) -> Result<&ADTProperty, AdtError> {
+        let prop_no_value = ADTProperty::ref_from_bytes(
+            &self.0[offset..offset + size_of::<[char; 32]>() + size_of::<u32>()],
+        )
+        .map_err(|_| AdtError::BadOffset)?;
+        // Check that our property is no bigger than 1 MB
+        if prop_no_value.header.size & 0x7ff00000 != 0 {
+            return Err(AdtError::BadOffset);
+        }
+
+        if offset + prop_no_value.size() > self.0.len() {
+            return Err(AdtError::BadOffset);
+        }
+        let prop = ADTProperty::ref_from_bytes(
+            &self.0[offset
+                ..offset
+                    + size_of::<[char; 32]>()
+                    + size_of::<u32>()
+                    + align(prop_no_value.header.size as usize)
+            ],
+        )
+        .map_err(|_| AdtError::BadOffset)?;
+
+        Ok(prop)
+    }
+}
+
+/// An ADT node consists of a header (the part described by the struct), packed
+/// key:value properties, and subnodes. Properties are always before subnodes
+/// in memory.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct ADTNodeHeader {
+    property_count: u32,
+    child_count: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ADTNode<'a> {
+    container: &'a ADT,
+    header: &'a ADTNodeHeader,
+}
+
+impl PartialEq for ADTNode<'_> {
+    fn eq(&self, b: &ADTNode<'_>) -> bool {
+        core::ptr::eq(self.header.as_bytes(), b.header.as_bytes())
+    }
+}
+
+/// An ADT property is simply a collection of bytes preceded by a header which
+/// denotes its name and size in bytes (exclusive of the header).
+#[repr(C)]
+#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct ADTPropertyHeader {
+    name: [c_char; 32],
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, FromBytes, Immutable, KnownLayout)]
+pub struct ADTProperty {
+    header: ADTPropertyHeader,
+    value: [u8],
+}
+
+/// ADTPropertyStringIterator
+#[derive(Debug)]
+pub struct ADTPropertyStringIterator<'a> {
+    value: &'a [u8],
+}
+
+impl<'a> Iterator for ADTPropertyStringIterator<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        match CStr::from_bytes_until_nul(self.value) {
+            Ok(cs) => match cs.to_str() {
+                Ok(s) => {
+                    match self.value.iter().position(|&x| x == 0) {
+                        Some(nul) => self.value = &self.value[(nul + 1)..],
+                        None => self.value = &[],
+                    }
+                    Some(s)
+                }
+                Err(_) => {
+                    self.value = &[];
+                    None
+                }
+            },
+            Err(_) => {
+                self.value = &[];
+                None
+            }
+        }
+    }
+}
+
+/// ADTPropertiesIterator
+pub struct ADTPropertiesIterator<'a> {
+    container: &'a ADT,
+    next_property_res: Option<Result<&'a ADTProperty, AdtError>>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for ADTPropertiesIterator<'a> {
+    type Item = Result<&'a ADTProperty, AdtError>;
+
+    fn next(&mut self) -> Option<Result<&'a ADTProperty, AdtError>> {
+        let Some(property_res) = self.next_property_res.take() else {
+            return None;
+        };
+        let remaining = core::mem::take(&mut self.remaining);
+        let property = match property_res {
+            Err(e) => return Some(Err(e)),
+            Ok(v) => v,
+        };
+
+        if remaining > 1 {
+            self.next_property_res = Some(
+                self.container.property_from_offset(
+                    self.container
+                        .0
+                        .element_offset(property.header.as_bytes().first().unwrap())
+                        .unwrap()
+                        + property.size(),
+                ),
+            );
+            self.remaining = remaining - 1;
+        }
+
+        Some(Ok(property))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for ADTPropertiesIterator<'_> {}
+
+#[repr(C, packed(1))]
+pub struct ADTSegmentRanges {
+    phys: u64,
+    iova: u64,
+    remap: u64,
+    size: u32,
+    unk: u32,
+}
+
+/// Determine if an ADT node's name is equal to some string bounded by a length.
+/// This is required to match the semantics expected when doing a full ADT path
+/// trace.
+fn node_names_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+
+    if b.contains('@') && a.as_bytes().get(b.len()) == Some(&b'@') {
+        return true;
+    }
+
+    false
+}
+
+fn get_cells(src: &[u32]) -> u64 {
+    let mut val: u64 = 0;
+
+    src.iter()
+        .enumerate()
+        .for_each(|(i, &x)| val |= (x as u64) << (32 * i));
+
+    val
+}
+
+fn get_cells_u8(src: &[u8]) -> u64 {
+    let mut val: u64 = 0;
+
+    for chunk in src.rchunks_exact(4) {
+        val = (val << 32) | (u32::from_le_bytes(chunk.try_into().unwrap()) as u64)
+    }
+
+    val
+}
+
+/// Retrieve the register container (addr, size) of a given node at the end of
+/// a node path trace.
+///
+/// Each addr and size is a contiguous array of u32s with `#address-cells` or
+/// `#size-cells` elements. The entire `reg` property is similarly a contiguous
+/// array of these containers [(addr, size), (addr, size), ...]. The `i` argument
+/// is an index into this array.
+pub fn get_reg_container<'a>(
+    container: &'a ADT,
+    nodes: &Trace<'a>,
+    pname: &str,
+    i: i32,
+) -> Result<(u64, u64), AdtError> {
+    let head = container.root();
+
+    // Sanity check to make sure we have at least one node in the path
+    if nodes.is_empty() {
+        return Err(AdtError::BadPath);
+    }
+
+    if core::ptr::eq(
+        nodes[0].header.as_bytes(),
+        container.root().header.as_bytes(),
+    ) {
+        return Err(AdtError::BadOffset);
+    }
+
+    let mut cursor: usize = nodes.len() - 1;
+
+    let mut node = nodes[cursor];
+
+    let mut parent = { if cursor > 0 { nodes[cursor - 1] } else { head } };
+
+    let mut addr_cells = parent.named_prop("#address-cells")?.u32()?;
+
+    let mut size_cells = parent.named_prop("#size-cells")?.u32()?;
+
+    if addr_cells < 1 || addr_cells > 2 || size_cells > 2 {
+        return Err(AdtError::BadNCells);
+    }
+
+    let reg = node.named_prop(pname)?;
+
+    if reg.header.size == 0 {
+        return Err(AdtError::NotFound);
+    }
+
+    // Check that the reg property is big enough to contain a reg
+    // container at index i.
+    if reg.header.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
+        return Err(AdtError::BadValue);
+    }
+
+    let addr_elems: &[u32];
+    let size_elems: &[u32];
+
+    // SAFETY: For a reg property, this pointer arithmetic is always true,
+    // as we check above that i is within bounds.
+    unsafe {
+        let aref_ptr: *const u32 =
+            (reg.value.as_ptr() as *const u32).add((i as u32 * (addr_cells + size_cells)) as usize);
+
+        let sref_ptr = aref_ptr.add((addr_cells) as usize);
+
+        addr_elems = core::slice::from_raw_parts(aref_ptr, addr_cells as usize);
+
+        size_elems = core::slice::from_raw_parts(sref_ptr, size_cells as usize);
+    }
+
+    let mut addr = get_cells(addr_elems);
+    let size = get_cells(size_elems);
+
+    while parent != head {
+        cursor -= 1;
+        node = parent;
+        parent = if cursor > 0 { nodes[cursor - 1] } else { head };
+
+        let ranges = match node.named_prop("ranges") {
+            Ok(r) => r,
+            Err(AdtError::NotFound) => break,
+            Err(e) => return Err(e),
+        };
+
+        let paddr_cells = parent.named_prop("#address-cells")?.u32()?;
+
+        if paddr_cells < 1 || paddr_cells > 2 || size_cells > 2 {
+            return Err(AdtError::BadNCells);
+        }
+
+        let entry_size = (4 * (paddr_cells + addr_cells + size_cells)) as usize;
+        let slice = ranges.value_slice();
+
+        for range in slice.chunks_exact(entry_size) {
+            let (ca_ref, remainder) = range.split_at(4 * addr_cells as usize);
+            let (pa_ref, cs_ref) = remainder.split_at(4 * paddr_cells as usize);
+
+            let child_addr = get_cells_u8(ca_ref);
+            let parent_addr = get_cells_u8(pa_ref);
+            let child_size = get_cells_u8(cs_ref);
+
+            if addr >= child_addr && (addr + size) <= (child_addr + child_size) {
+                addr = addr - child_addr + parent_addr;
+                break;
+            }
+        }
+
+        size_cells = parent.named_prop("#size-cells")?.u32()?;
+
+        addr_cells = paddr_cells;
+    }
+
+    Ok((addr, size))
+}
+
+impl<'a> ADTNode<'a> {
+    pub fn offset(&self) -> usize {
+        self.container
+            .0
+            .element_offset(self.header.as_bytes().first().unwrap())
+            .unwrap()
+    }
+
+    /// Walk the properties at the top of the current node's memory to arrive at
+    /// the node immediately following it. This could be a child node or a sibling.
+    /// Use the relevant wrappers for additional safety.
+    fn next_node(&self) -> Result<ADTNode<'a>, AdtError> {
+        let p = self.properties()
+            .last()
+            .unwrap() // There is always at least the first property, or an error
+            ?;
+
+        let res = self.container.node_from_offset(
+            self.container
+                .0
+                .element_offset(p.header.as_bytes().first().unwrap())
+                .unwrap()
+                + p.size(),
+        );
+        res
+    }
+
+    pub fn properties(&self) -> ADTPropertiesIterator<'a> {
+        let first_property = self
+            .container
+            .property_from_offset(self.offset() + size_of::<ADTNodeHeader>());
+        ADTPropertiesIterator {
+            container: self.container,
+            next_property_res: Some(first_property),
+            remaining: self.header.property_count as usize,
+        }
+    }
+
+    /// Walk the properties at the top of the current node's memory to arrive at
+    /// the first child node of the current node
+    pub fn first_child(&self) -> Result<ADTNode<'a>, AdtError> {
+        if self.header.child_count < 1 {
+            return Err(AdtError::NotFound);
+        }
+
+        self.next_node()
+    }
+
+    /// Searches the node for a property with the given name, and returns it if
+    /// found.
+    pub fn named_prop(&self, name: &str) -> Result<&'a ADTProperty, AdtError> {
+        for p in self.properties() {
+            let p = p?;
+            if p.name() == name {
+                return Ok(p);
+            }
+        }
+        Err(AdtError::NotFound)
+    }
+
+    pub fn name(&self) -> Result<&str, AdtError> {
+        self.named_prop("name")?.str()
+    }
+
+    /// Returns a reference to the current node's closest sibling
+    pub fn next_sibling(&self) -> Result<ADTNode<'a>, AdtError> {
+        if self.header.child_count < 1 {
+            return self.next_node();
+        }
+
+        let mut c = self.first_child()?;
+
+        for _ in 0..self.header.child_count {
+            c = c.next_sibling()?;
+        }
+        Ok(c)
+    }
+
+    /// Walks the node's subnodes and searches for one with the specified name
+    pub fn subnode_by_name(&self, name: &str) -> Result<ADTNode<'a>, AdtError> {
+        let mut c = self.first_child()?;
+
+        for _ in 0..self.header.child_count {
+            let prop = c.named_prop("name")?;
+            if node_names_equal(prop.str()?, name) {
+                return Ok(c);
+            }
+            c = c.next_sibling()?;
+        }
+        Err(AdtError::NotFound)
+    }
+
+    pub fn is_compatible(&self, compatible: &str) -> Result<bool, AdtError> {
+        match self.named_prop("compatible") {
+            Ok(prop) => Ok(prop.str_iter().any(|c| c == compatible)),
+            Err(AdtError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn compatible(&self, index: usize) -> Option<&str> {
+        let prop = self.named_prop("compatible").ok()?;
+        prop.str_iter().nth(index)
+    }
+}
+
+impl ADTProperty {
+    pub fn value_slice(&self) -> &[u8] {
+        &self.value
+    }
+
+    pub fn name(&self) -> &str {
+        CStr::from_bytes_until_nul(&self.header.name)
+            .unwrap()
+            .to_str()
+            .unwrap()
+    }
+
+    pub fn str(&self) -> Result<&str, AdtError> {
+        match CStr::from_bytes_until_nul(&self.value) {
+            Ok(cs) => match cs.to_str() {
+                Ok(s) => Ok(s),
+                Err(_e) => Err(AdtError::BadValue),
+            },
+            Err(_e) => Err(AdtError::BadValue),
+        }
+    }
+
+    pub fn str_iter<'a>(&'a self) -> ADTPropertyStringIterator<'a> {
+        ADTPropertyStringIterator {
+            value: self.value_slice(),
+        }
+    }
+
+    pub fn u32(&self) -> Result<u32, AdtError> {
+        if self.header.size != 4 {
+            return Err(AdtError::BadLength);
+        }
+
+        Ok(u32::from_ne_bytes(self.value[..4].try_into().unwrap()))
+    }
+
+    pub fn u64(&self) -> Result<u64, AdtError> {
+        if self.header.size != 8 {
+            return Err(AdtError::BadLength);
+        }
+
+        Ok(u64::from_ne_bytes(self.value[..8].try_into().unwrap()))
+    }
+
+    fn size(&self) -> usize {
+        size_of::<[c_char; 32]>()
+            + size_of::<u32>()
+            + align(self.header.size as usize)
+    }
+}
