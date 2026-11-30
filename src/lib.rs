@@ -117,7 +117,7 @@ impl ADT {
         let prop = ADTProperty::ref_from_bytes(
             &self.0[offset
                 ..offset
-                    + size_of::<[char; 32]>()
+                    + size_of::<[c_char; 32]>()
                     + size_of::<u32>()
                     + align(prop_no_value.header.size as usize)
             ],
