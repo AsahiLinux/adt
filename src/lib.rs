@@ -342,16 +342,6 @@ fn node_names_equal(a: &str, b: &str) -> bool {
     false
 }
 
-fn get_cells(src: &[u32]) -> u64 {
-    let mut val: u64 = 0;
-
-    src.iter()
-        .enumerate()
-        .for_each(|(i, &x)| val |= (x as u64) << (32 * i));
-
-    val
-}
-
 fn get_cells_u8(src: &[u8]) -> u64 {
     let mut val: u64 = 0;
 
@@ -402,30 +392,19 @@ impl ADTNodeTrace<'_> {
             return Err(AdtError::NotFound);
         }
 
-        // Check that the reg property is big enough to contain a reg
-        // container at index i.
-        if reg.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
-            return Err(AdtError::BadValue);
-        }
+        let addr_len = addr_cells as usize * size_of::<u32>();
+        let size_len = size_cells as usize * size_of::<u32>();
+        let stride = addr_len + size_len;
 
-        let addr_elems: &[u32];
-        let size_elems: &[u32];
+        let entry = reg
+            .value_slice()
+            .get(i as usize * stride..)
+            .and_then(|rest| rest.get(..stride))
+            .ok_or(AdtError::BadValue)?;
+        let (addr_bytes, size_bytes) = entry.split_at(addr_len);
 
-        // SAFETY: For a reg property, this pointer arithmetic is always true,
-        // as we check above that i is within bounds.
-        unsafe {
-            let aref_ptr: *const u32 = (reg.value.as_ptr() as *const u32)
-                .add((i as u32 * (addr_cells + size_cells)) as usize);
-
-            let sref_ptr = aref_ptr.add((addr_cells) as usize);
-
-            addr_elems = core::slice::from_raw_parts(aref_ptr, addr_cells as usize);
-
-            size_elems = core::slice::from_raw_parts(sref_ptr, size_cells as usize);
-        }
-
-        let mut addr = get_cells(addr_elems);
-        let size = get_cells(size_elems);
+        let mut addr = get_cells_u8(addr_bytes);
+        let size = get_cells_u8(size_bytes);
 
         while parent != head {
             cursor -= 1;
