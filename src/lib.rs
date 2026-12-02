@@ -119,6 +119,15 @@ impl ADT {
         Ok(adt)
     }
 
+    pub fn from_slice_mut(slice: &mut [u8]) -> Result<&mut Self, AdtError> {
+        let adt = ADT::mut_from_bytes(slice).map_err(|_| AdtError::BadOffset)?;
+
+        // assert root node validity
+        adt.node_from_offset(0)?;
+
+        Ok(adt)
+    }
+
     pub fn root(&self) -> ADTNode<'_> {
         self.node_from_offset(0).unwrap()
     }
