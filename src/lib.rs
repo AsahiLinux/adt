@@ -104,7 +104,7 @@ impl ADT {
         )
         .map_err(|_| AdtError::BadOffset)?;
         // Check that our property is no bigger than 1 MB
-        if prop_no_value.header.size & 0x7ff00000 != 0 {
+        if prop_no_value.size & 0x7ff00000 != 0 {
             return Err(AdtError::BadOffset);
         }
 
@@ -116,7 +116,7 @@ impl ADT {
                 ..offset
                     + size_of::<[c_char; 32]>()
                     + size_of::<u32>()
-                    + align(prop_no_value.header.size as usize)],
+                    + align(prop_no_value.size as usize)],
         )
         .map_err(|_| AdtError::BadOffset)?;
 
@@ -148,17 +148,11 @@ impl PartialEq for ADTNode<'_> {
 
 /// An ADT property is simply a collection of bytes preceded by a header which
 /// denotes its name and size in bytes (exclusive of the header).
-#[repr(C)]
-#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
-pub struct ADTPropertyHeader {
+#[repr(C, packed)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct ADTProperty {
     name: [c_char; 32],
     size: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, FromBytes, Immutable, KnownLayout)]
-pub struct ADTProperty {
-    header: ADTPropertyHeader,
     value: [u8],
 }
 
@@ -217,7 +211,7 @@ impl<'a> Iterator for ADTPropertiesIterator<'a> {
                 self.container.property_from_offset(
                     self.container
                         .0
-                        .element_offset(property.header.as_bytes().first().unwrap())
+                        .element_offset(property.as_bytes().first().unwrap())
                         .unwrap()
                         + property.size(),
                 ),
@@ -323,13 +317,13 @@ pub fn get_reg_container<'a>(
 
     let reg = node.named_prop(pname)?;
 
-    if reg.header.size == 0 {
+    if reg.size == 0 {
         return Err(AdtError::NotFound);
     }
 
     // Check that the reg property is big enough to contain a reg
     // container at index i.
-    if reg.header.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
+    if reg.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
         return Err(AdtError::BadValue);
     }
 
@@ -415,7 +409,7 @@ impl<'a> ADTNode<'a> {
         self.container.node_from_offset(
             self.container
                 .0
-                .element_offset(p.header.as_bytes().first().unwrap())
+                .element_offset(p.as_bytes().first().unwrap())
                 .unwrap()
                 + p.size(),
         )
@@ -506,7 +500,7 @@ impl ADTProperty {
     }
 
     pub fn name(&self) -> &str {
-        CStr::from_bytes_until_nul(&self.header.name)
+        CStr::from_bytes_until_nul(&self.name)
             .unwrap()
             .to_str()
             .unwrap()
@@ -529,7 +523,7 @@ impl ADTProperty {
     }
 
     pub fn u32(&self) -> Result<u32, AdtError> {
-        if self.header.size != 4 {
+        if self.size != 4 {
             return Err(AdtError::BadLength);
         }
 
@@ -537,7 +531,7 @@ impl ADTProperty {
     }
 
     pub fn u64(&self) -> Result<u64, AdtError> {
-        if self.header.size != 8 {
+        if self.size != 8 {
             return Err(AdtError::BadLength);
         }
 
@@ -545,6 +539,6 @@ impl ADTProperty {
     }
 
     fn size(&self) -> usize {
-        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.header.size as usize)
+        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.size as usize)
     }
 }
