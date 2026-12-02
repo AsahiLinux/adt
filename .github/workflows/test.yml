@@ -1,0 +1,42 @@
+# This is a basic workflow to help you get started with Actions
+
+name: test
+
+# Controls when the action will run.
+on:
+  # Triggers the workflow on push or pull request events but only for the main branch
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04-arm
+
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: install nightly rust
+        run: |
+          rm -f ~/.cargo/bin/rustfmt
+          rm -f ~/.cargo/bin/cargo-fmt
+          rustup toolchain install nightly --component rustfmt --component clippy --allow-downgrade
+
+      - name: Obtain test ADTs
+        run: |
+          curl -sL https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_linux_arm64.tar.gz | tar -xzf -
+          ./ipsw extract --dtree --remote https://updates.cdn-apple.com/2024SummerFCS/fullrestores/062-52859/932E0A8F-6644-4759-82DA-F8FA8DEA806A/UniversalMac_14.6.1_23G93_Restore.ipsw
+          for im4p in  */Firmware/all_flash/DeviceTree.*.im4p; do ./ipsw img4 im4p extract $im4p; done
+
+      - name: Run tests
+        run: |
+          . "$HOME/.cargo/env"
+          git diff
+          git reset --hard
+          cargo test
