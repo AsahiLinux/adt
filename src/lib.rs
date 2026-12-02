@@ -44,6 +44,43 @@ impl<'a> From<ADTNodeTrace<'a>> for ADTNode<'a> {
     }
 }
 
+fn check_node(header: &ADTNodeHeader) -> Result<(), AdtError> {
+    if header.property_count > 2048 || header.property_count == 0 || header.child_count > 2048 {
+        return Err(AdtError::BadOffset);
+    }
+
+    Ok(())
+}
+
+fn node_from_slice(slice: &[u8]) -> Result<ADTNode<'_>, AdtError> {
+    let (header, rest) = ADTNodeHeader::ref_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
+
+    check_node(header)?;
+
+    Ok(ADTNode { header, rest })
+}
+
+fn check_property(slice: &[u8], prop: &ADTProperty) -> Result<(), AdtError> {
+    // Check that our property is no bigger than 1 MB
+    if prop.size & 0x7ff00000 != 0 {
+        return Err(AdtError::BadOffset);
+    }
+
+    if prop.size() > slice.len() {
+        return Err(AdtError::BadOffset);
+    }
+
+    Ok(())
+}
+
+fn property_from_slice(slice: &[u8]) -> Result<(&ADTProperty, &[u8]), AdtError> {
+    let (prop_no_value, _) =
+        ADTProperty::ref_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
+    check_property(slice, prop_no_value)?;
+    ADTProperty::ref_from_prefix_with_elems(slice, align(prop_no_value.size as usize))
+        .map_err(|_| AdtError::BadOffset)
+}
+
 impl ADT {
     pub fn from_slice(slice: &[u8]) -> Result<&Self, AdtError> {
         let adt = ADT::ref_from_bytes(slice).map_err(|_| AdtError::BadOffset)?;
@@ -75,7 +112,8 @@ impl ADT {
             };
 
             n = n.subnode_by_name(cursor)?;
-            b.try_push(n.offset()).map_err(|_| AdtError::BadPath)?;
+            b.try_push(self.node_offset(&n))
+                .map_err(|_| AdtError::BadPath)?;
             p = rest;
         }
 
@@ -91,44 +129,13 @@ impl ADT {
 
     /// Returns a reference to the ADTNodeHeader at the given address
     fn node_from_offset(&self, offset: usize) -> Result<ADTNode<'_>, AdtError> {
-        let header = ADTNodeHeader::ref_from_prefix(&self.0[offset..])
-            .map_err(|_| AdtError::BadOffset)?
-            .0;
-
-        if header.property_count > 2048 || header.property_count == 0 || header.child_count > 2048 {
-            return Err(AdtError::BadOffset);
-        }
-
-        Ok(ADTNode {
-            container: self,
-            header,
-        })
+        node_from_slice(&self.0[offset..])
     }
 
-    /// Returns a reference to the ADTNodeHeader at the given address
-    fn property_from_offset(&self, offset: usize) -> Result<&ADTProperty, AdtError> {
-        let prop_no_value = ADTProperty::ref_from_bytes(
-            &self.0[offset..offset + size_of::<[char; 32]>() + size_of::<u32>()],
-        )
-        .map_err(|_| AdtError::BadOffset)?;
-        // Check that our property is no bigger than 1 MB
-        if prop_no_value.size & 0x7ff00000 != 0 {
-            return Err(AdtError::BadOffset);
-        }
-
-        if offset + prop_no_value.size() > self.0.len() {
-            return Err(AdtError::BadOffset);
-        }
-        let prop = ADTProperty::ref_from_bytes(
-            &self.0[offset
-                ..offset
-                    + size_of::<[c_char; 32]>()
-                    + size_of::<u32>()
-                    + align(prop_no_value.size as usize)],
-        )
-        .map_err(|_| AdtError::BadOffset)?;
-
-        Ok(prop)
+    fn node_offset(&self, n: &ADTNode) -> usize {
+        self.0
+            .element_offset(n.header.as_bytes().first().unwrap())
+            .unwrap()
     }
 }
 
@@ -144,8 +151,8 @@ pub struct ADTNodeHeader {
 
 #[derive(Clone, Copy)]
 pub struct ADTNode<'a> {
-    container: &'a ADT,
     header: &'a ADTNodeHeader,
+    rest: &'a [u8],
 }
 
 #[derive(Clone)]
@@ -204,32 +211,28 @@ impl<'a> Iterator for ADTPropertyStringIterator<'a> {
 
 /// ADTPropertiesIterator
 pub struct ADTPropertiesIterator<'a> {
-    container: &'a ADT,
-    next_property_res: Option<Result<&'a ADTProperty, AdtError>>,
     remaining: usize,
+    rest: &'a [u8],
 }
 
 impl<'a> Iterator for ADTPropertiesIterator<'a> {
     type Item = Result<&'a ADTProperty, AdtError>;
 
     fn next(&mut self) -> Option<Result<&'a ADTProperty, AdtError>> {
-        let property_res = self.next_property_res.take()?;
+        let rest = core::mem::take(&mut self.rest);
         let remaining = core::mem::take(&mut self.remaining);
-        let property = match property_res {
-            Err(e) => return Some(Err(e)),
+
+        if remaining < 1 {
+            self.rest = rest;
+            return None;
+        }
+        let (property, rest) = match property_from_slice(rest) {
             Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
+        self.rest = rest;
 
         if remaining > 1 {
-            self.next_property_res = Some(
-                self.container.property_from_offset(
-                    self.container
-                        .0
-                        .element_offset(property.as_bytes().first().unwrap())
-                        .unwrap()
-                        + property.size(),
-                ),
-            );
             self.remaining = remaining - 1;
         }
 
@@ -401,39 +404,19 @@ impl ADTNodeTrace<'_> {
 }
 
 impl<'a> ADTNode<'a> {
-    pub fn offset(&self) -> usize {
-        self.container
-            .0
-            .element_offset(self.header.as_bytes().first().unwrap())
-            .unwrap()
-    }
-
     /// Walk the properties at the top of the current node's memory to arrive at
     /// the node immediately following it. This could be a child node or a sibling.
     /// Use the relevant wrappers for additional safety.
     fn next_node(&self) -> Result<ADTNode<'a>, AdtError> {
-        let p = self.properties()
-            .last()
-            .unwrap() // There is always at least the first property, or an error
-            ?;
-
-        self.container.node_from_offset(
-            self.container
-                .0
-                .element_offset(p.as_bytes().first().unwrap())
-                .unwrap()
-                + p.size(),
-        )
+        let mut p = self.properties();
+        while p.next().transpose()?.is_some() {}
+        node_from_slice(p.rest)
     }
 
     pub fn properties(&self) -> ADTPropertiesIterator<'a> {
-        let first_property = self
-            .container
-            .property_from_offset(self.offset() + size_of::<ADTNodeHeader>());
         ADTPropertiesIterator {
-            container: self.container,
-            next_property_res: Some(first_property),
             remaining: self.header.property_count as usize,
+            rest: self.rest,
         }
     }
 
