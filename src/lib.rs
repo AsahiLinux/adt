@@ -28,14 +28,20 @@ pub enum AdtError {
 const ADT_ALIGN: usize = 4;
 const ADT_MAX_DEPTH: usize = 8;
 
-type Trace<'a> = ArrayVec<ADTNode<'a>, ADT_MAX_DEPTH>;
-
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct ADT([u8]);
 
 fn align(u: usize) -> usize {
     (u + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1)
+}
+
+impl<'a> From<ADTNodeTrace<'a>> for ADTNode<'a> {
+    fn from(t: ADTNodeTrace<'a>) -> Self {
+        t.container
+            .node_from_offset(t.trace.into_iter().next_back().unwrap())
+            .unwrap()
+    }
 }
 
 impl ADT {
@@ -54,8 +60,8 @@ impl ADT {
 
     /// Get a reference to a node at a specified path, tracing the path to the
     /// desired node
-    pub fn node_path_trace(&self, path: &str) -> Result<(ADTNode<'_>, Trace<'_>), AdtError> {
-        let mut b = Trace::default();
+    pub fn node_path_trace(&self, path: &str) -> Result<ADTNodeTrace<'_>, AdtError> {
+        let mut b: ArrayVec<_, _> = Default::default();
         let mut p = path;
         let mut n = self.root();
 
@@ -69,16 +75,18 @@ impl ADT {
             };
 
             n = n.subnode_by_name(cursor)?;
-            b.try_push(n).map_err(|_| AdtError::BadPath)?;
+            b.try_push(n.offset()).map_err(|_| AdtError::BadPath)?;
             p = rest;
         }
 
-        Ok((n, b))
+        Ok(ADTNodeTrace {
+            container: self,
+            trace: b,
+        })
     }
 
     pub fn node_path(&self, path: &str) -> Result<ADTNode<'_>, AdtError> {
-        let (node, _trace) = self.node_path_trace(path)?;
-        Ok(node)
+        self.node_path_trace(path).map(Into::into)
     }
 
     /// Returns a reference to the ADTNodeHeader at the given address
@@ -138,6 +146,12 @@ pub struct ADTNodeHeader {
 pub struct ADTNode<'a> {
     container: &'a ADT,
     header: &'a ADTNodeHeader,
+}
+
+#[derive(Clone)]
+pub struct ADTNodeTrace<'a> {
+    container: &'a ADT,
+    trace: ArrayVec<usize, ADT_MAX_DEPTH>,
 }
 
 impl PartialEq for ADTNode<'_> {
@@ -273,120 +287,117 @@ fn get_cells_u8(src: &[u8]) -> u64 {
     val
 }
 
-/// Retrieve the register container (addr, size) of a given node at the end of
-/// a node path trace.
-///
-/// Each addr and size is a contiguous array of u32s with `#address-cells` or
-/// `#size-cells` elements. The entire `reg` property is similarly a contiguous
-/// array of these containers [(addr, size), (addr, size), ...]. The `i` argument
-/// is an index into this array.
-pub fn get_reg_container<'a>(
-    container: &'a ADT,
-    nodes: &Trace<'a>,
-    pname: &str,
-    i: i32,
-) -> Result<(u64, u64), AdtError> {
-    let head = container.root();
+impl ADTNodeTrace<'_> {
+    pub fn get_reg(&self, pname: &str, i: i32) -> Result<(u64, u64), AdtError> {
+        let head = self.container.root();
 
-    // Sanity check to make sure we have at least one node in the path
-    if nodes.is_empty() {
-        return Err(AdtError::BadPath);
-    }
+        // Sanity check to make sure we have at least one node in the path
+        if self.trace.is_empty() {
+            return Err(AdtError::BadPath);
+        }
 
-    if core::ptr::eq(
-        nodes[0].header.as_bytes(),
-        container.root().header.as_bytes(),
-    ) {
-        return Err(AdtError::BadOffset);
-    }
+        if self.trace[0] == 0 {
+            return Err(AdtError::BadOffset);
+        }
 
-    let mut cursor: usize = nodes.len() - 1;
+        let mut cursor: usize = self.trace.len() - 1;
 
-    let mut node = nodes[cursor];
+        let mut node = self.container.node_from_offset(self.trace[cursor])?;
 
-    let mut parent = { if cursor > 0 { nodes[cursor - 1] } else { head } };
-
-    let mut addr_cells = parent.named_prop("#address-cells")?.u32()?;
-
-    let mut size_cells = parent.named_prop("#size-cells")?.u32()?;
-
-    #[allow(clippy::manual_range_contains)]
-    if addr_cells < 1 || addr_cells > 2 || size_cells > 2 {
-        return Err(AdtError::BadNCells);
-    }
-
-    let reg = node.named_prop(pname)?;
-
-    if reg.size == 0 {
-        return Err(AdtError::NotFound);
-    }
-
-    // Check that the reg property is big enough to contain a reg
-    // container at index i.
-    if reg.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
-        return Err(AdtError::BadValue);
-    }
-
-    let addr_elems: &[u32];
-    let size_elems: &[u32];
-
-    // SAFETY: For a reg property, this pointer arithmetic is always true,
-    // as we check above that i is within bounds.
-    unsafe {
-        let aref_ptr: *const u32 =
-            (reg.value.as_ptr() as *const u32).add((i as u32 * (addr_cells + size_cells)) as usize);
-
-        let sref_ptr = aref_ptr.add((addr_cells) as usize);
-
-        addr_elems = core::slice::from_raw_parts(aref_ptr, addr_cells as usize);
-
-        size_elems = core::slice::from_raw_parts(sref_ptr, size_cells as usize);
-    }
-
-    let mut addr = get_cells(addr_elems);
-    let size = get_cells(size_elems);
-
-    while parent != head {
-        cursor -= 1;
-        node = parent;
-        parent = if cursor > 0 { nodes[cursor - 1] } else { head };
-
-        let ranges = match node.named_prop("ranges") {
-            Ok(r) => r,
-            Err(AdtError::NotFound) => break,
-            Err(e) => return Err(e),
+        let mut parent = {
+            if cursor > 0 {
+                self.container.node_from_offset(self.trace[cursor - 1])?
+            } else {
+                head
+            }
         };
 
-        let paddr_cells = parent.named_prop("#address-cells")?.u32()?;
+        let mut addr_cells = parent.named_prop("#address-cells")?.u32()?;
+
+        let mut size_cells = parent.named_prop("#size-cells")?.u32()?;
 
         #[allow(clippy::manual_range_contains)]
-        if paddr_cells < 1 || paddr_cells > 2 || size_cells > 2 {
+        if addr_cells < 1 || addr_cells > 2 || size_cells > 2 {
             return Err(AdtError::BadNCells);
         }
 
-        let entry_size = (4 * (paddr_cells + addr_cells + size_cells)) as usize;
-        let slice = ranges.value_slice();
+        let reg = node.named_prop(pname)?;
 
-        for range in slice.chunks_exact(entry_size) {
-            let (ca_ref, remainder) = range.split_at(4 * addr_cells as usize);
-            let (pa_ref, cs_ref) = remainder.split_at(4 * paddr_cells as usize);
-
-            let child_addr = get_cells_u8(ca_ref);
-            let parent_addr = get_cells_u8(pa_ref);
-            let child_size = get_cells_u8(cs_ref);
-
-            if addr >= child_addr && (addr + size) <= (child_addr + child_size) {
-                addr = addr - child_addr + parent_addr;
-                break;
-            }
+        if reg.size == 0 {
+            return Err(AdtError::NotFound);
         }
 
-        size_cells = parent.named_prop("#size-cells")?.u32()?;
+        // Check that the reg property is big enough to contain a reg
+        // container at index i.
+        if reg.size < (i as u32 + 1) * (addr_cells + size_cells) * 4 {
+            return Err(AdtError::BadValue);
+        }
 
-        addr_cells = paddr_cells;
+        let addr_elems: &[u32];
+        let size_elems: &[u32];
+
+        // SAFETY: For a reg property, this pointer arithmetic is always true,
+        // as we check above that i is within bounds.
+        unsafe {
+            let aref_ptr: *const u32 = (reg.value.as_ptr() as *const u32)
+                .add((i as u32 * (addr_cells + size_cells)) as usize);
+
+            let sref_ptr = aref_ptr.add((addr_cells) as usize);
+
+            addr_elems = core::slice::from_raw_parts(aref_ptr, addr_cells as usize);
+
+            size_elems = core::slice::from_raw_parts(sref_ptr, size_cells as usize);
+        }
+
+        let mut addr = get_cells(addr_elems);
+        let size = get_cells(size_elems);
+
+        while parent != head {
+            cursor -= 1;
+            node = parent;
+            parent = if cursor > 0 {
+                self.container.node_from_offset(self.trace[cursor - 1])?
+            } else {
+                head
+            };
+
+            let ranges = match node.named_prop("ranges") {
+                Ok(r) => r,
+                Err(AdtError::NotFound) => break,
+                Err(e) => return Err(e),
+            };
+
+            let paddr_cells = parent.named_prop("#address-cells")?.u32()?;
+
+            #[allow(clippy::manual_range_contains)]
+            if paddr_cells < 1 || paddr_cells > 2 || size_cells > 2 {
+                return Err(AdtError::BadNCells);
+            }
+
+            let entry_size = (4 * (paddr_cells + addr_cells + size_cells)) as usize;
+            let slice = ranges.value_slice();
+
+            for range in slice.chunks_exact(entry_size) {
+                let (ca_ref, remainder) = range.split_at(4 * addr_cells as usize);
+                let (pa_ref, cs_ref) = remainder.split_at(4 * paddr_cells as usize);
+
+                let child_addr = get_cells_u8(ca_ref);
+                let parent_addr = get_cells_u8(pa_ref);
+                let child_size = get_cells_u8(cs_ref);
+
+                if addr >= child_addr && (addr + size) <= (child_addr + child_size) {
+                    addr = addr - child_addr + parent_addr;
+                    break;
+                }
+            }
+
+            size_cells = parent.named_prop("#size-cells")?.u32()?;
+
+            addr_cells = paddr_cells;
+        }
+
+        Ok((addr, size))
     }
-
-    Ok((addr, size))
 }
 
 impl<'a> ADTNode<'a> {
