@@ -503,6 +503,33 @@ impl<'a> ADTNode<'a> {
         let prop = self.named_prop("compatible").ok()?;
         prop.str_iter().nth(index)
     }
+
+    pub fn find_carveout_region(&self, paddr: u64, size: u64) -> Result<&'a ADTProperty, AdtError> {
+        for prop in self.properties() {
+            let prop = prop?;
+            if prop.name().starts_with("region-id-") {
+                if prop.size != 16 {
+                    return Err(AdtError::BadLength);
+                }
+
+                if paddr == u64::from_ne_bytes(prop.value[..8].try_into().unwrap())
+                    && size == u64::from_ne_bytes(prop.value[8..16].try_into().unwrap())
+                {
+                    return Ok(prop);
+                }
+            }
+        }
+        Err(AdtError::NotFound)
+    }
+
+    pub fn carveout_region_num(&self, paddr: u64, size: u64) -> Result<u32, AdtError> {
+        let region = self
+            .find_carveout_region(paddr, size)?
+            .name()
+            .strip_prefix("region-id-")
+            .ok_or(AdtError::BadValue)?;
+        region.parse::<u32>().map_err(|_| AdtError::BadValue)
+    }
 }
 
 impl ADTProperty {
