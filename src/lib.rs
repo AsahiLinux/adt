@@ -31,6 +31,9 @@ pub enum AdtError {
 const ADT_ALIGN: usize = 4;
 const ADT_MAX_DEPTH: usize = 8;
 
+/// Bit indicating this property needs to be filled with a device-specific value by iBoot
+const ADT_TEMPLATE: usize = 0x80000000;
+
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct ADT([u8]);
@@ -73,7 +76,7 @@ fn node_from_slice_mut(slice: &mut [u8]) -> Result<ADTNodeMut<'_>, AdtError> {
 
 fn check_property(slice: &[u8], prop: &ADTProperty) -> Result<(), AdtError> {
     // Check that our property is no bigger than 1 MB
-    if prop.size & 0x7ff00000 != 0 {
+    if (prop.size as usize & !ADT_TEMPLATE) >> 20 != 0 {
         return Err(AdtError::BadOffset);
     }
 
@@ -88,16 +91,22 @@ fn property_from_slice(slice: &[u8]) -> Result<(&ADTProperty, &[u8]), AdtError> 
     let (prop_no_value, _) =
         ADTProperty::ref_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
     check_property(slice, prop_no_value)?;
-    ADTProperty::ref_from_prefix_with_elems(slice, align(prop_no_value.size as usize))
-        .map_err(|_| AdtError::BadOffset)
+    ADTProperty::ref_from_prefix_with_elems(
+        slice,
+        align(prop_no_value.size as usize & !ADT_TEMPLATE),
+    )
+    .map_err(|_| AdtError::BadOffset)
 }
 
 fn property_from_slice_mut(slice: &mut [u8]) -> Result<(&mut ADTProperty, &mut [u8]), AdtError> {
     let (prop_no_value, _) =
         ADTProperty::ref_from_prefix(&*slice).map_err(|_| AdtError::BadOffset)?;
     check_property(slice, prop_no_value)?;
-    ADTProperty::mut_from_prefix_with_elems(slice, align(prop_no_value.size as usize))
-        .map_err(|_| AdtError::BadOffset)
+    ADTProperty::mut_from_prefix_with_elems(
+        slice,
+        align(prop_no_value.size as usize & !ADT_TEMPLATE),
+    )
+    .map_err(|_| AdtError::BadOffset)
 }
 
 impl ADT {
@@ -727,6 +736,6 @@ impl ADTProperty {
     }
 
     fn size(&self) -> usize {
-        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.size as usize)
+        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.size as usize & !ADT_TEMPLATE)
     }
 }
