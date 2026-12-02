@@ -334,15 +334,6 @@ impl<'a> Iterator for ADTPropertiesIteratorMut<'a> {
 
 impl ExactSizeIterator for ADTPropertiesIteratorMut<'_> {}
 
-#[repr(C, packed(1))]
-pub struct ADTSegmentRanges {
-    phys: u64,
-    iova: u64,
-    remap: u64,
-    size: u32,
-    unk: u32,
-}
-
 /// Determine if an ADT node's name is equal to some string bounded by a length.
 /// This is required to match the semantics expected when doing a full ADT path
 /// trace.
