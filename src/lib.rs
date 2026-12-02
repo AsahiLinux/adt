@@ -2,6 +2,9 @@
 
 #![no_std]
 
+#[cfg(feature = "ffi")]
+pub mod ffi;
+
 use core::ffi::*;
 use core::mem::size_of;
 
@@ -167,6 +170,19 @@ impl ADT {
     fn node_offset(&self, n: &ADTNode) -> usize {
         self.0
             .element_offset(n.header.as_bytes().first().unwrap())
+            .unwrap()
+    }
+
+    #[cfg(feature = "ffi")]
+    fn property_from_offset(&self, offset: usize) -> Result<&ADTProperty, AdtError> {
+        let (prop, _) = property_from_slice(&self.0[offset..])?;
+        Ok(prop)
+    }
+
+    #[cfg(feature = "ffi")]
+    fn property_offset(&self, p: &ADTProperty) -> usize {
+        self.0
+            .element_offset(p.as_bytes().first().unwrap())
             .unwrap()
     }
 }
