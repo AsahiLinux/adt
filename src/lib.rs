@@ -54,10 +54,7 @@ impl ADT {
 
     /// Get a reference to a node at a specified path, tracing the path to the
     /// desired node
-    pub fn node_path_trace(
-        &self,
-        path: &str,
-    ) -> Result<(ADTNode<'_>, Trace<'_>), AdtError> {
+    pub fn node_path_trace(&self, path: &str) -> Result<(ADTNode<'_>, Trace<'_>), AdtError> {
         let mut b = Trace::default();
         let mut p = path;
         let mut n = self.root();
@@ -119,8 +116,7 @@ impl ADT {
                 ..offset
                     + size_of::<[c_char; 32]>()
                     + size_of::<u32>()
-                    + align(prop_no_value.header.size as usize)
-            ],
+                    + align(prop_no_value.header.size as usize)],
         )
         .map_err(|_| AdtError::BadOffset)?;
 
@@ -209,9 +205,7 @@ impl<'a> Iterator for ADTPropertiesIterator<'a> {
     type Item = Result<&'a ADTProperty, AdtError>;
 
     fn next(&mut self) -> Option<Result<&'a ADTProperty, AdtError>> {
-        let Some(property_res) = self.next_property_res.take() else {
-            return None;
-        };
+        let property_res = self.next_property_res.take()?;
         let remaining = core::mem::take(&mut self.remaining);
         let property = match property_res {
             Err(e) => return Some(Err(e)),
@@ -322,6 +316,7 @@ pub fn get_reg_container<'a>(
 
     let mut size_cells = parent.named_prop("#size-cells")?.u32()?;
 
+    #[allow(clippy::manual_range_contains)]
     if addr_cells < 1 || addr_cells > 2 || size_cells > 2 {
         return Err(AdtError::BadNCells);
     }
@@ -370,6 +365,7 @@ pub fn get_reg_container<'a>(
 
         let paddr_cells = parent.named_prop("#address-cells")?.u32()?;
 
+        #[allow(clippy::manual_range_contains)]
         if paddr_cells < 1 || paddr_cells > 2 || size_cells > 2 {
             return Err(AdtError::BadNCells);
         }
@@ -416,14 +412,13 @@ impl<'a> ADTNode<'a> {
             .unwrap() // There is always at least the first property, or an error
             ?;
 
-        let res = self.container.node_from_offset(
+        self.container.node_from_offset(
             self.container
                 .0
                 .element_offset(p.header.as_bytes().first().unwrap())
                 .unwrap()
                 + p.size(),
-        );
-        res
+        )
     }
 
     pub fn properties(&self) -> ADTPropertiesIterator<'a> {
@@ -550,8 +545,6 @@ impl ADTProperty {
     }
 
     fn size(&self) -> usize {
-        size_of::<[c_char; 32]>()
-            + size_of::<u32>()
-            + align(self.header.size as usize)
+        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.header.size as usize)
     }
 }
