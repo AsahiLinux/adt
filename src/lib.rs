@@ -60,6 +60,14 @@ fn node_from_slice(slice: &[u8]) -> Result<ADTNode<'_>, AdtError> {
     Ok(ADTNode { header, rest })
 }
 
+fn node_from_slice_mut(slice: &mut [u8]) -> Result<ADTNodeMut<'_>, AdtError> {
+    let (header, rest) = ADTNodeHeader::mut_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
+
+    check_node(header)?;
+
+    Ok(ADTNodeMut { header, rest })
+}
+
 fn check_property(slice: &[u8], prop: &ADTProperty) -> Result<(), AdtError> {
     // Check that our property is no bigger than 1 MB
     if prop.size & 0x7ff00000 != 0 {
@@ -81,6 +89,14 @@ fn property_from_slice(slice: &[u8]) -> Result<(&ADTProperty, &[u8]), AdtError> 
         .map_err(|_| AdtError::BadOffset)
 }
 
+fn property_from_slice_mut(slice: &mut [u8]) -> Result<(&mut ADTProperty, &mut [u8]), AdtError> {
+    let (prop_no_value, _) =
+        ADTProperty::ref_from_prefix(&*slice).map_err(|_| AdtError::BadOffset)?;
+    check_property(slice, prop_no_value)?;
+    ADTProperty::mut_from_prefix_with_elems(slice, align(prop_no_value.size as usize))
+        .map_err(|_| AdtError::BadOffset)
+}
+
 impl ADT {
     pub fn from_slice(slice: &[u8]) -> Result<&Self, AdtError> {
         let adt = ADT::ref_from_bytes(slice).map_err(|_| AdtError::BadOffset)?;
@@ -93,6 +109,10 @@ impl ADT {
 
     pub fn root(&self) -> ADTNode<'_> {
         self.node_from_offset(0).unwrap()
+    }
+
+    pub fn root_mut(&mut self) -> ADTNodeMut<'_> {
+        self.node_from_offset_mut(0).unwrap()
     }
 
     /// Get a reference to a node at a specified path, tracing the path to the
@@ -127,9 +147,21 @@ impl ADT {
         self.node_path_trace(path).map(Into::into)
     }
 
+    pub fn node_path_mut(&mut self, path: &str) -> Result<ADTNodeMut<'_>, AdtError> {
+        let t = self.node_path_trace(path)?;
+        let offset = t.trace.into_iter().next_back().unwrap();
+        let node = self.node_from_offset_mut(offset)?;
+        Ok(node)
+    }
+
     /// Returns a reference to the ADTNodeHeader at the given address
     fn node_from_offset(&self, offset: usize) -> Result<ADTNode<'_>, AdtError> {
         node_from_slice(&self.0[offset..])
+    }
+
+    /// Returns a reference to the ADTNodeHeader at the given address
+    fn node_from_offset_mut(&mut self, offset: usize) -> Result<ADTNodeMut<'_>, AdtError> {
+        node_from_slice_mut(&mut self.0[offset..])
     }
 
     fn node_offset(&self, n: &ADTNode) -> usize {
@@ -153,6 +185,11 @@ pub struct ADTNodeHeader {
 pub struct ADTNode<'a> {
     header: &'a ADTNodeHeader,
     rest: &'a [u8],
+}
+
+pub struct ADTNodeMut<'a> {
+    header: &'a ADTNodeHeader,
+    rest: &'a mut [u8],
 }
 
 #[derive(Clone)]
@@ -245,6 +282,41 @@ impl<'a> Iterator for ADTPropertiesIterator<'a> {
 }
 
 impl ExactSizeIterator for ADTPropertiesIterator<'_> {}
+
+pub struct ADTPropertiesIteratorMut<'a> {
+    remaining: usize,
+    rest: &'a mut [u8],
+}
+
+impl<'a> Iterator for ADTPropertiesIteratorMut<'a> {
+    type Item = Result<&'a mut ADTProperty, AdtError>;
+
+    fn next(&mut self) -> Option<Result<&'a mut ADTProperty, AdtError>> {
+        let rest = core::mem::take(&mut self.rest);
+        let remaining = core::mem::take(&mut self.remaining);
+
+        if remaining < 1 {
+            return None;
+        }
+        let (property, rest) = match property_from_slice_mut(rest) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        self.rest = rest;
+
+        if remaining > 1 {
+            self.remaining = remaining - 1;
+        }
+
+        Some(Ok(property))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for ADTPropertiesIteratorMut<'_> {}
 
 #[repr(C, packed(1))]
 pub struct ADTSegmentRanges {
@@ -515,9 +587,107 @@ impl<'a> ADTNode<'a> {
     }
 }
 
+impl<'a> ADTNodeMut<'a> {
+    pub fn into_properties(self) -> ADTPropertiesIteratorMut<'a> {
+        ADTPropertiesIteratorMut {
+            remaining: self.header.property_count as usize,
+            rest: self.rest,
+        }
+    }
+
+    pub fn properties(&mut self) -> ADTPropertiesIteratorMut<'_> {
+        ADTPropertiesIteratorMut {
+            remaining: self.header.property_count as usize,
+            rest: self.rest,
+        }
+    }
+
+    /// Walk the properties at the top of the current node's memory to arrive at
+    /// the node immediately following it. This could be a child node or a sibling.
+    /// Use the relevant wrappers for additional safety.
+    fn next_node(self) -> Result<ADTNodeMut<'a>, AdtError> {
+        let mut p = self.into_properties();
+        while p.next().transpose()?.is_some() {}
+        node_from_slice_mut(p.rest)
+    }
+
+    /// Walk the properties at the top of the current node's memory to arrive at
+    /// the first child node of the current node
+    pub fn first_child(self) -> Result<ADTNodeMut<'a>, AdtError> {
+        if self.header.child_count < 1 {
+            return Err(AdtError::NotFound);
+        }
+
+        self.next_node()
+    }
+
+    /// Searches the node for a property with the given name, and returns it if
+    /// found.
+    pub fn named_prop(&mut self, name: &str) -> Result<&mut ADTProperty, AdtError> {
+        for p in self.properties() {
+            let p = p?;
+            if p.name() == name {
+                return Ok(p);
+            }
+        }
+        Err(AdtError::NotFound)
+    }
+
+    pub fn name(&mut self) -> Result<&str, AdtError> {
+        self.named_prop("name")?.str()
+    }
+
+    /// Returns a reference to the current node's closest sibling
+    pub fn next_sibling(self) -> Result<ADTNodeMut<'a>, AdtError> {
+        if self.header.child_count < 1 {
+            return self.next_node();
+        }
+
+        let child_count = self.header.child_count;
+        let mut c = self.first_child()?;
+
+        for _ in 0..child_count {
+            c = c.next_sibling()?;
+        }
+        Ok(c)
+    }
+
+    /// Walks the node's subnodes and searches for one with the specified name
+    pub fn subnode_by_name(self, name: &str) -> Result<ADTNodeMut<'a>, AdtError> {
+        let child_count = self.header.child_count;
+        let mut c = self.first_child()?;
+
+        for _ in 0..child_count {
+            let prop = c.named_prop("name")?;
+            if node_names_equal(prop.str()?, name) {
+                return Ok(c);
+            }
+            c = c.next_sibling()?;
+        }
+        Err(AdtError::NotFound)
+    }
+
+    pub fn is_compatible(&mut self, compatible: &str) -> Result<bool, AdtError> {
+        match self.named_prop("compatible") {
+            Ok(prop) => Ok(prop.str_iter().any(|c| c == compatible)),
+            Err(AdtError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn compatible(&mut self, index: usize) -> Option<&str> {
+        let prop = self.named_prop("compatible").ok()?;
+        prop.str_iter().nth(index)
+    }
+}
+
 impl ADTProperty {
     pub fn value_slice(&self) -> &[u8] {
         &self.value
+    }
+
+    pub fn value_slice_mut(&mut self) -> &mut [u8] {
+        &mut self.value
     }
 
     pub fn name(&self) -> &str {
@@ -541,6 +711,17 @@ impl ADTProperty {
         ADTPropertyStringIterator {
             value: self.value_slice(),
         }
+    }
+
+    pub fn set(&mut self, val: &[u8]) -> Result<(), AdtError> {
+        if val.len() != self.size as usize {
+            return Err(AdtError::BadLength);
+        }
+
+        let (value, padding) = self.value_slice_mut().split_at_mut(val.len());
+        value.copy_from_slice(val);
+        padding.fill(0);
+        Ok(())
     }
 
     pub fn u32(&self) -> Result<u32, AdtError> {
