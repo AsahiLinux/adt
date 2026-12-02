@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 #[cfg(feature = "ffi")]
 pub mod ffi;
@@ -12,7 +12,7 @@ use arrayvec::ArrayVec;
 use zerocopy::{FromBytes, IntoBytes};
 use zerocopy_derive::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq)]
 pub enum AdtError {
     #[error("Not found")]
     NotFound = -1,
@@ -746,5 +746,68 @@ impl ADTProperty {
 
     fn size(&self) -> usize {
         size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.size as usize & !ADT_TEMPLATE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use super::*;
+
+    static ADT: LazyLock<&'static ADT> = LazyLock::new(|| {
+        let adt_path = "23G93__MacOS/Firmware/all_flash/DeviceTree.j514map.payload";
+        let adt_bytes = std::fs::read(adt_path).unwrap();
+        ADT::from_slice(Box::new(adt_bytes).leak()).unwrap()
+    });
+
+    #[test]
+    fn uart_reg() -> Result<(), AdtError> {
+        assert_eq!(
+            ADT.node_path_trace("/arm-io/uart0")?.get_reg("reg", 0),
+            Ok((0x391200000, 0x4000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uart_compat() -> Result<(), AdtError> {
+        assert_eq!(
+            ADT.node_path("/arm-io/uart0")?.compatible(0),
+            Some("uart-1,samsung")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn root_is_compatible() -> Result<(), AdtError> {
+        assert!(ADT.root().is_compatible("J514mAP")?);
+        assert!(ADT.root().is_compatible("AppleARM")?);
+        assert!(!ADT.root().is_compatible("foobar")?);
+        Ok(())
+    }
+
+    #[test]
+    fn carveout_region() -> Result<(), AdtError> {
+        assert_eq!(
+            ADT.node_path("/chosen/carveout-memory-map")?
+                .carveout_region_num(0x00000108D2EA4000, 0x0000000000004000),
+            Err(AdtError::NotFound) // The template ADT does not have the carveouts filled in
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn set_prop_roundtrip() -> Result<(), AdtError> {
+        let mut adt2_bytes = Box::from(&ADT.0);
+        let adt2 = ADT::from_slice_mut(&mut adt2_bytes)?;
+        adt2.node_path_mut("/vram")?
+            .named_prop("reg")?
+            .set([123u64, 456u64].as_bytes())?;
+        assert_eq!(
+            adt2.node_path_trace("/vram")?.get_reg("reg", 0)?,
+            (123u64, 456u64)
+        );
+        Ok(())
     }
 }
