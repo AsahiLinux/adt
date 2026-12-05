@@ -215,7 +215,7 @@ pub struct ADTNodeHeader {
     child_count: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct ADTNode<'a> {
     header: &'a ADTNodeHeader,
     rest: &'a [u8],
@@ -785,6 +785,11 @@ mod tests {
         assert!(ADT.root().is_compatible("AppleARM")?);
         assert!(!ADT.root().is_compatible("foobar")?);
         Ok(())
+    }
+
+    #[test]
+    fn get_root() {
+        assert_eq!(ADT.node_path("/"), Ok(ADT.root()))
     }
 
     #[test]
