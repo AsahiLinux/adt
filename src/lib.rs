@@ -45,7 +45,7 @@ fn align(u: usize) -> usize {
 impl<'a> From<ADTNodeTrace<'a>> for ADTNode<'a> {
     fn from(t: ADTNodeTrace<'a>) -> Self {
         t.container
-            .node_from_offset(t.trace.into_iter().next_back().unwrap())
+            .node_from_offset(t.trace.into_iter().next_back().unwrap_or(0))
             .unwrap()
     }
 }
