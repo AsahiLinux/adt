@@ -42,7 +42,7 @@ fn align(u: usize) -> usize {
     (u + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1)
 }
 
-impl<'a> From<ADTNodeTrace<'a>> for ADTNode<'a> {
+impl<'a> From<ADTNodeTrace<'a>> for ADTNodeRef<'a> {
     fn from(t: ADTNodeTrace<'a>) -> Self {
         t.container
             .node_from_offset(t.trace.into_iter().next_back().unwrap_or(0))
@@ -58,20 +58,20 @@ fn check_node(header: &ADTNodeHeader) -> Result<(), AdtError> {
     Ok(())
 }
 
-fn node_from_slice(slice: &[u8]) -> Result<ADTNode<'_>, AdtError> {
+fn node_from_slice(slice: &[u8]) -> Result<ADTNodeRef<'_>, AdtError> {
     let (header, rest) = ADTNodeHeader::ref_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
 
     check_node(header)?;
 
-    Ok(ADTNode { header, rest })
+    Ok(ADTNodeRef { header, rest })
 }
 
-fn node_from_slice_mut(slice: &mut [u8]) -> Result<ADTNodeMut<'_>, AdtError> {
+fn node_from_slice_mut(slice: &mut [u8]) -> Result<ADTNodeRefMut<'_>, AdtError> {
     let (header, rest) = ADTNodeHeader::mut_from_prefix(slice).map_err(|_| AdtError::BadOffset)?;
 
     check_node(header)?;
 
-    Ok(ADTNodeMut { header, rest })
+    Ok(ADTNodeRefMut { header, rest })
 }
 
 fn check_property(slice: &[u8], prop: &ADTProperty) -> Result<(), AdtError> {
@@ -128,11 +128,11 @@ impl ADT {
         Ok(adt)
     }
 
-    pub fn root(&self) -> ADTNode<'_> {
+    pub fn root(&self) -> ADTNodeRef<'_> {
         self.node_from_offset(0).unwrap()
     }
 
-    pub fn root_mut(&mut self) -> ADTNodeMut<'_> {
+    pub fn root_mut(&mut self) -> ADTNodeRefMut<'_> {
         self.node_from_offset_mut(0).unwrap()
     }
 
@@ -164,11 +164,11 @@ impl ADT {
         })
     }
 
-    pub fn node_path(&self, path: &str) -> Result<ADTNode<'_>, AdtError> {
+    pub fn node_path(&self, path: &str) -> Result<ADTNodeRef<'_>, AdtError> {
         self.node_path_trace(path).map(Into::into)
     }
 
-    pub fn node_path_mut(&mut self, path: &str) -> Result<ADTNodeMut<'_>, AdtError> {
+    pub fn node_path_mut(&mut self, path: &str) -> Result<ADTNodeRefMut<'_>, AdtError> {
         let t = self.node_path_trace(path)?;
         let offset = t.trace.into_iter().next_back().unwrap();
         let node = self.node_from_offset_mut(offset)?;
@@ -176,16 +176,16 @@ impl ADT {
     }
 
     /// Returns a reference to the ADTNodeHeader at the given address
-    fn node_from_offset(&self, offset: usize) -> Result<ADTNode<'_>, AdtError> {
+    fn node_from_offset(&self, offset: usize) -> Result<ADTNodeRef<'_>, AdtError> {
         node_from_slice(&self.0[offset..])
     }
 
     /// Returns a reference to the ADTNodeHeader at the given address
-    fn node_from_offset_mut(&mut self, offset: usize) -> Result<ADTNodeMut<'_>, AdtError> {
+    fn node_from_offset_mut(&mut self, offset: usize) -> Result<ADTNodeRefMut<'_>, AdtError> {
         node_from_slice_mut(&mut self.0[offset..])
     }
 
-    fn node_offset(&self, n: &ADTNode) -> usize {
+    fn node_offset(&self, n: &ADTNodeRef) -> usize {
         self.0
             .element_offset(n.header.as_bytes().first().unwrap())
             .unwrap()
@@ -216,12 +216,12 @@ pub struct ADTNodeHeader {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ADTNode<'a> {
+pub struct ADTNodeRef<'a> {
     header: &'a ADTNodeHeader,
     rest: &'a [u8],
 }
 
-pub struct ADTNodeMut<'a> {
+pub struct ADTNodeRefMut<'a> {
     header: &'a ADTNodeHeader,
     rest: &'a mut [u8],
 }
@@ -232,8 +232,8 @@ pub struct ADTNodeTrace<'a> {
     trace: ArrayVec<usize, ADT_MAX_DEPTH>,
 }
 
-impl PartialEq for ADTNode<'_> {
-    fn eq(&self, b: &ADTNode<'_>) -> bool {
+impl PartialEq for ADTNodeRef<'_> {
+    fn eq(&self, b: &ADTNodeRef<'_>) -> bool {
         core::ptr::eq(self.header.as_bytes(), b.header.as_bytes())
     }
 }
@@ -479,11 +479,11 @@ impl ADTNodeTrace<'_> {
     }
 }
 
-impl<'a> ADTNode<'a> {
+impl<'a> ADTNodeRef<'a> {
     /// Walk the properties at the top of the current node's memory to arrive at
     /// the node immediately following it. This could be a child node or a sibling.
     /// Use the relevant wrappers for additional safety.
-    fn next_node(&self) -> Result<ADTNode<'a>, AdtError> {
+    fn next_node(&self) -> Result<ADTNodeRef<'a>, AdtError> {
         let mut p = self.properties();
         while p.next().transpose()?.is_some() {}
         node_from_slice(p.rest)
@@ -498,7 +498,7 @@ impl<'a> ADTNode<'a> {
 
     /// Walk the properties at the top of the current node's memory to arrive at
     /// the first child node of the current node
-    pub fn first_child(&self) -> Result<ADTNode<'a>, AdtError> {
+    pub fn first_child(&self) -> Result<ADTNodeRef<'a>, AdtError> {
         if self.header.child_count < 1 {
             return Err(AdtError::NotFound);
         }
@@ -523,7 +523,7 @@ impl<'a> ADTNode<'a> {
     }
 
     /// Returns a reference to the current node's closest sibling
-    pub fn next_sibling(&self) -> Result<ADTNode<'a>, AdtError> {
+    pub fn next_sibling(&self) -> Result<ADTNodeRef<'a>, AdtError> {
         if self.header.child_count < 1 {
             return self.next_node();
         }
@@ -537,7 +537,7 @@ impl<'a> ADTNode<'a> {
     }
 
     /// Walks the node's subnodes and searches for one with the specified name
-    pub fn subnode_by_name(&self, name: &str) -> Result<ADTNode<'a>, AdtError> {
+    pub fn subnode_by_name(&self, name: &str) -> Result<ADTNodeRef<'a>, AdtError> {
         let mut c = self.first_child()?;
 
         for _ in 0..self.header.child_count {
@@ -563,7 +563,11 @@ impl<'a> ADTNode<'a> {
         prop.str_iter().nth(index)
     }
 
-    pub fn find_carveout_region(&self, paddr: u64, size: u64) -> Result<&'a ADTProperty, AdtError> {
+    pub fn find_carveout_region(
+        &self,
+        paddr: u64,
+        size: u64,
+    ) -> Result<&'a ADTProperty, AdtError> {
         for prop in self.properties() {
             let prop = prop?;
             if prop.name().starts_with("region-id-") {
@@ -591,7 +595,7 @@ impl<'a> ADTNode<'a> {
     }
 }
 
-impl<'a> ADTNodeMut<'a> {
+impl<'a> ADTNodeRefMut<'a> {
     pub fn into_properties(self) -> ADTPropertiesIteratorMut<'a> {
         ADTPropertiesIteratorMut {
             remaining: self.header.property_count as usize,
@@ -609,7 +613,7 @@ impl<'a> ADTNodeMut<'a> {
     /// Walk the properties at the top of the current node's memory to arrive at
     /// the node immediately following it. This could be a child node or a sibling.
     /// Use the relevant wrappers for additional safety.
-    fn next_node(self) -> Result<ADTNodeMut<'a>, AdtError> {
+    fn next_node(self) -> Result<ADTNodeRefMut<'a>, AdtError> {
         let mut p = self.into_properties();
         while p.next().transpose()?.is_some() {}
         node_from_slice_mut(p.rest)
@@ -617,7 +621,7 @@ impl<'a> ADTNodeMut<'a> {
 
     /// Walk the properties at the top of the current node's memory to arrive at
     /// the first child node of the current node
-    pub fn first_child(self) -> Result<ADTNodeMut<'a>, AdtError> {
+    pub fn first_child(self) -> Result<ADTNodeRefMut<'a>, AdtError> {
         if self.header.child_count < 1 {
             return Err(AdtError::NotFound);
         }
@@ -642,7 +646,7 @@ impl<'a> ADTNodeMut<'a> {
     }
 
     /// Returns a reference to the current node's closest sibling
-    pub fn next_sibling(self) -> Result<ADTNodeMut<'a>, AdtError> {
+    pub fn next_sibling(self) -> Result<ADTNodeRefMut<'a>, AdtError> {
         if self.header.child_count < 1 {
             return self.next_node();
         }
@@ -657,7 +661,7 @@ impl<'a> ADTNodeMut<'a> {
     }
 
     /// Walks the node's subnodes and searches for one with the specified name
-    pub fn subnode_by_name(self, name: &str) -> Result<ADTNodeMut<'a>, AdtError> {
+    pub fn subnode_by_name(self, name: &str) -> Result<ADTNodeRefMut<'a>, AdtError> {
         let child_count = self.header.child_count;
         let mut c = self.first_child()?;
 
