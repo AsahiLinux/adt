@@ -30,7 +30,7 @@ jobs:
 
       - name: Obtain test ADTs
         run: |
-          curl -sL https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_linux_arm64.tar.gz | tar -xzf -
+          curl -sL https://github.com/blacktop/ipsw/releases/download/v3.1.762/ipsw_3.1.762_linux_arm64.tar.gz | tar -xzf -
           ./ipsw extract --dtree --remote https://updates.cdn-apple.com/2024SummerFCS/fullrestores/062-52859/932E0A8F-6644-4759-82DA-F8FA8DEA806A/UniversalMac_14.6.1_23G93_Restore.ipsw
           for im4p in  */Firmware/all_flash/DeviceTree.*.im4p; do ./ipsw img4 im4p extract $im4p; done
 
