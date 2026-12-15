@@ -243,7 +243,7 @@ impl PartialEq for ADTNode<'_> {
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct ADTProperty {
-    name: [c_char; 32],
+    name: [u8; 32],
     size: u32,
     value: [u8],
 }
@@ -745,7 +745,7 @@ impl ADTProperty {
     }
 
     fn size(&self) -> usize {
-        size_of::<[c_char; 32]>() + size_of::<u32>() + align(self.size as usize & !ADT_TEMPLATE)
+        size_of::<[u8; 32]>() + size_of::<u32>() + align(self.size as usize & !ADT_TEMPLATE)
     }
 }
 
