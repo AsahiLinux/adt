@@ -34,6 +34,12 @@ const ADT_MAX_DEPTH: usize = 8;
 /// Bit indicating this property needs to be filled with a device-specific value by iBoot
 const ADT_TEMPLATE: usize = 0x80000000;
 
+/// Size of the property name field
+const ADT_PROPERTY_NAME_SIZE: usize = 32;
+
+/// Maximum property value size
+const ADT_MAX_PROPERTY_SIZE: usize = (1 << 20) - 1;
+
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct ADT([u8]);
@@ -75,8 +81,7 @@ fn node_from_slice_mut(slice: &mut [u8]) -> Result<ADTNodeRefMut<'_>, AdtError> 
 }
 
 fn check_property(slice: &[u8], prop: &ADTProperty) -> Result<(), AdtError> {
-    // Check that our property is no bigger than 1 MB
-    if (prop.size as usize & !ADT_TEMPLATE) >> 20 != 0 {
+    if (prop.size as usize & !ADT_TEMPLATE) > ADT_MAX_PROPERTY_SIZE {
         return Err(AdtError::BadOffset);
     }
 
@@ -243,7 +248,7 @@ impl PartialEq for ADTNodeRef<'_> {
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct ADTProperty {
-    name: [u8; 32],
+    name: [u8; ADT_PROPERTY_NAME_SIZE],
     size: u32,
     value: [u8],
 }
@@ -563,11 +568,7 @@ impl<'a> ADTNodeRef<'a> {
         prop.str_iter().nth(index)
     }
 
-    pub fn find_carveout_region(
-        &self,
-        paddr: u64,
-        size: u64,
-    ) -> Result<&'a ADTProperty, AdtError> {
+    pub fn find_carveout_region(&self, paddr: u64, size: u64) -> Result<&'a ADTProperty, AdtError> {
         for prop in self.properties() {
             let prop = prop?;
             if prop.name().starts_with("region-id-") {
@@ -749,7 +750,9 @@ impl ADTProperty {
     }
 
     fn size(&self) -> usize {
-        size_of::<[u8; 32]>() + size_of::<u32>() + align(self.size as usize & !ADT_TEMPLATE)
+        size_of::<[u8; ADT_PROPERTY_NAME_SIZE]>()
+            + size_of::<u32>()
+            + align(self.size as usize & !ADT_TEMPLATE)
     }
 }
 
